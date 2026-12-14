@@ -1,7 +1,7 @@
 {
   "id": "soda",
   "name": "Soda",
-  "version": "0.2.0",
+  "version": "0.3.0-beta.1",
   "minAppVersion": "0.1.18",
   "main": "index.js",
   "playback": "stream",
@@ -19,6 +19,11 @@
     {
       "title": "音乐分类",
       "page": "categories",
+      "icon": "note"
+    },
+    {
+      "title": "本机最近播放",
+      "page": "local-recent",
       "icon": "note"
     }
   ]

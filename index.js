@@ -1,6 +1,9 @@
 const API = 'https://beta-luna.douyin.com';
 const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36';
 const details = new Map();
+const catalogTracks = new Map();
+const HISTORY_KEY = 'sogud-soda-recent-v1';
+const HISTORY_LIMIT = 50;
 
 function fail(message) {
   const error = new Error(message);
@@ -35,13 +38,56 @@ function image(value) {
 
 function song(track) {
   const album = track.album || {};
-  return {
+  const result = {
     id: String(track.id),
     name: track.name || '未命名歌曲',
     duration: Number(track.duration || track.duration_ms || 0),
     artists: (track.artists || []).map(a => ({ id: String(a.id || ''), name: a.name || a.simple_display_name || '', imageUrl: image(a.url_avatar) })),
     album: { id: String(album.id || ''), name: album.name || '', imageUrl: image(album.url_cover) },
   };
+  const saved = historyTrack(result);
+  if (saved) {
+    catalogTracks.delete(saved.id);
+    catalogTracks.set(saved.id, saved);
+    if (catalogTracks.size > 500) catalogTracks.delete(catalogTracks.keys().next().value);
+  }
+  return result;
+}
+
+function historyTrack(track) {
+  if (!track || typeof track.id !== 'string' || !/^\d{1,32}$/.test(track.id)) return null;
+  const label = (value, limit = 160) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
+  const person = item => ({ id: label(item?.id, 32), name: label(item?.name) });
+  return {
+    id: track.id,
+    name: label(track.name) || '未命名歌曲',
+    duration: Number.isFinite(track.duration) && track.duration > 0 ? track.duration : 0,
+    artists: Array.isArray(track.artists) ? track.artists.slice(0, 12).map(person) : [],
+    album: person(track.album),
+  };
+}
+
+export function recent() {
+  const stored = host.storage.get(HISTORY_KEY);
+  if (!Array.isArray(stored)) return [];
+  const seen = new Set();
+  const tracks = [];
+  for (const item of stored.slice(0, HISTORY_LIMIT)) {
+    const track = historyTrack(item);
+    if (!track || seen.has(track.id)) continue;
+    tracks.push(track);
+    seen.add(track.id);
+  }
+  return tracks;
+}
+
+export function played({ id } = {}) {
+  if (typeof id !== 'string' || !/^\d{1,32}$/.test(id)) return;
+  const previous = recent();
+  // Only record metadata from Soda's anonymous public catalog or prior local history.
+  const track = catalogTracks.get(id) || previous.find(item => item.id === id);
+  if (!track) return;
+  host.storage.set(HISTORY_KEY, [track, ...previous.filter(item => item.id !== id)].slice(0, HISTORY_LIMIT));
 }
 
 function collection(p) {
@@ -204,6 +250,15 @@ async function categories() {
 }
 
 export async function browse({ page }) {
+  if (page === 'local-recent') {
+    const tracks = recent();
+    return {
+      title: '本机最近播放',
+      subtitle: tracks.length ? '仅此设备 · 最近开始播放的公开歌曲' : '播放来自 Soda 的公开歌曲后会出现在这里',
+      sections: tracks.length ? [{ tracks }] : [],
+    };
+  }
+  if (typeof page !== 'string') throw fail('没有这个页面');
   if (page === 'categories') {
     return { title: '音乐分类', sections: [{ title: '风格与场景', links: await categories() }] };
   }
@@ -228,6 +283,7 @@ export async function browse({ page }) {
 const PASSPORT = 'https://api.qishui.com';
 const AUTH_QUERY = 'passport_jssdk_version=2.4.13&passport_jssdk_type=normal&is_from_ttaccountsdk=1&aid=386088';
 let loginEpoch = 0;
+let sessionRevision = 0;
 let accountCheckedAt = 0;
 
 function loginError(message, expired = false) {
@@ -238,6 +294,56 @@ function loginError(message, expired = false) {
 
 function cookieHeader(cookies) {
   return Object.entries(cookies).map(([name, value]) => name + '=' + value).join('; ');
+}
+
+function acceptPassportCookies(response, cookies) {
+  for (const line of response.headers.getSetCookie()) {
+    const pair = line.split(';', 1)[0];
+    const equal = pair.indexOf('=');
+    if (equal <= 0) continue;
+    const name = pair.slice(0, equal).trim();
+    if (!/^[A-Za-z0-9_-]+$/.test(name) || ['__proto__', 'constructor', 'prototype'].includes(name)) continue;
+    const value = pair.slice(equal + 1);
+    if (!value || /;\s*max-age=0(?:;|$)/i.test(line)) delete cookies[name];
+    else cookies[name] = value;
+  }
+}
+
+function completionURL(raw, base = PASSPORT) {
+  if (typeof raw !== 'string' || !raw || raw.length > 4096 || /[\r\n]/.test(raw)) throw loginError('汽水返回的登录完成地址无效');
+  let url;
+  try { url = new URL(raw, base); }
+  catch (_) { throw loginError('汽水返回的登录完成地址无效'); }
+  if (url.origin !== PASSPORT || url.username || url.password) throw loginError('汽水返回了非账号服务的登录完成地址，已停止');
+  url.hash = '';
+  return url.href;
+}
+
+// Only follow a completion link from a confirmed QR response. Each hop is
+// checked before sending cookies; verification or throttling is never retried.
+async function completeConfirmedLogin(raw, cookies, epoch) {
+  let url = completionURL(raw);
+  const visited = new Set();
+  for (let hop = 0; hop < 4; hop++) {
+    if (epoch !== loginEpoch) throw loginError('登录已取消');
+    if (visited.has(url)) break;
+    visited.add(url);
+    let response;
+    try {
+      response = await fetch(url, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10000),
+        headers: { 'User-Agent': WEB_UA, ...(Object.keys(cookies).length ? { Cookie: cookieHeader(cookies) } : {}) },
+      });
+    } catch (_) { throw loginError('完成扫码登录失败：无法连接汽水账号服务'); }
+    if (epoch !== loginEpoch) throw loginError('登录已取消');
+    acceptPassportCookies(response, cookies);
+    if (response.ok || (cookies.sessionid || cookies.sessionid_ss) && [301, 302, 303, 307, 308].includes(response.status)) return;
+    if (![301, 302, 303, 307, 308].includes(response.status)) throw loginError('汽水没有完成扫码登录（HTTP ' + response.status + '）');
+    url = completionURL(response.headers.get('location'), url);
+  }
+  throw loginError('汽水登录完成地址跳转异常，请在官方客户端检查账号状态');
 }
 
 async function passport(path, cookies, form) {
@@ -265,15 +371,7 @@ async function passport(path, cookies, form) {
     throw loginError(stage + '失败：无法连接汽水账号服务，请检查网络后重试');
   }
   if (!response.ok) throw loginError(stage + '失败（HTTP ' + response.status + '），请稍后重试', response.status === 401);
-  for (const line of response.headers.getSetCookie()) {
-    const pair = line.split(';', 1)[0];
-    const equal = pair.indexOf('=');
-    if (equal <= 0) continue;
-    const name = pair.slice(0, equal).trim();
-    if (!/^[A-Za-z0-9_-]+$/.test(name) || ['__proto__', 'constructor', 'prototype'].includes(name)) continue;
-    if (/;\s*max-age=0(?:;|$)/i.test(line)) delete cookies[name];
-    else cookies[name] = pair.slice(equal + 1);
-  }
+  acceptPassportCookies(response, cookies);
   let result;
   try {
     const text = await response.text();
@@ -284,8 +382,10 @@ async function passport(path, cookies, form) {
   }
   if (!result || typeof result !== 'object') throw loginError(stage + '失败：账号服务响应格式无效');
   const data = result.data || result;
-  const code = Number(data.error_code || result.error_code || 0);
+  const code = [data.error_code, result.error_code, data.status_code, result.status_code, result.status_info?.status_code, result.status_info?.code]
+    .map(Number).find(value => Number.isSafeInteger(value) && value !== 0) || 0;
   if (code === 13) throw loginError('汽水登录已过期，请重新扫码', true);
+  if (code === 7) throw loginError(stage + '失败：汽水限制了尝试次数，请稍后手动重试');
   if (code === 2046) throw loginError('汽水要求额外验证，请先在官方客户端完成验证，再重新扫码');
   if (code || result.message === 'error') {
     const detail = Number.isSafeInteger(code) && code !== 0 ? '服务码 ' + code : '服务未提供错误码';
@@ -306,18 +406,21 @@ async function profile(cookies) {
 }
 
 export async function account() {
-  const epoch = loginEpoch;
+  const revision = sessionRevision;
   const session = host.storage.get('session');
   if (!session?.cookies || !session.profile) return null;
   if (Date.now() - accountCheckedAt < 60000) return session.profile;
   try {
     const user = await profile(session.cookies);
-    if (epoch !== loginEpoch) return null;
+    if (revision !== sessionRevision) return host.storage.get('session')?.profile ?? null;
+    sessionRevision++;
     host.storage.set('session', { cookies: session.cookies, profile: user });
     accountCheckedAt = Date.now();
     return user;
   } catch (error) {
-    if (epoch === loginEpoch && error.code === 'signIn') {
+    if (revision !== sessionRevision) return host.storage.get('session')?.profile ?? null;
+    if (error.code === 'signIn') {
+      sessionRevision++;
       host.storage.remove('session');
       accountCheckedAt = 0;
       return null;
@@ -334,18 +437,17 @@ export async function signIn() {
   const data = await passport('/passport/web/get_qrcode/?' + AUTH_QUERY + '&next=https%3A%2F%2Fapi.qishui.com&need_logo=false&need_short_url=false&is_new_login=1', cookies);
   if (epoch !== loginEpoch) throw loginError('登录已取消');
   let source;
+  if (typeof data.qrcode_index_url !== 'string' || data.qrcode_index_url.length > 8192) throw loginError('汽水音乐没有返回有效登录二维码');
   try { source = new URL(data.qrcode_index_url); }
   catch (_) { throw loginError('汽水音乐没有返回有效登录二维码'); }
-  const qrToken = source.searchParams.get('token');
-  if (source.protocol !== 'https:' || source.hostname !== 'bff-pc.qishui.com' || !qrToken || !data.token) {
+  if (source.protocol !== 'https:' || !['bff-pc.qishui.com', 'api.qishui.com'].includes(source.host)
+      || source.username || source.password || typeof data.token !== 'string' || !data.token || data.token.length > 8192) {
     throw loginError('汽水音乐没有返回有效登录二维码');
   }
-  // The official desktop client wraps the SDK token in Soda's mobile scan page.
-  const qr = new URL('https://bff-pc.qishui.com/light/invoke/scan_login');
-  qr.searchParams.set('token', qrToken);
-  qr.searchParams.set('os', host.platform === 'darwin' ? 'Mac' : 'Windows');
-  qr.searchParams.set('computer_name', 'Soda');
-  host.signInPrompt({ qr: qr.toString(), text: '请打开汽水音乐 App 扫一扫，并在手机上确认登录' });
+  // Preserve the provider's exact scan URL and its attempt-specific flags.
+  const qr = data.qrcode_index_url;
+  const frontier = [true, 1, '1', 'true'].includes(data.is_frontier);
+  host.signInPrompt({ qr, text: '请打开汽水音乐 App 扫一扫，并在手机上确认登录' });
   const expiry = Number(data.expire_time || 0);
   const expiresAt = expiry > 1e12 ? expiry : expiry > 1e9 ? expiry * 1000 : Date.now() + (expiry || 180) * 1000;
   const deadline = Math.min(Date.now() + 180000, expiresAt);
@@ -353,19 +455,23 @@ export async function signIn() {
     await new Promise(resolve => setTimeout(resolve, 2000));
     if (epoch !== loginEpoch) break;
     const state = await passport('/passport/web/check_qrconnect/?' + AUTH_QUERY, cookies, {
-      need_logo: 'false', need_short_url: 'false', is_frontier: 'true', token: data.token, is_new_login: '1', next: PASSPORT,
+      need_logo: 'false', need_short_url: 'false', is_frontier: String(frontier), token: data.token, is_new_login: '1', next: PASSPORT,
     });
     if (epoch !== loginEpoch) break;
-    const status = String(state.status || '');
-    if (['4', '5', 'refused', 'expired', 'cancelled'].includes(status)) {
+    const status = String(state.status ?? '').trim().toLowerCase();
+    if (['4', '5', 'refused', 'expired', 'expire', 'timeout', 'cancelled', 'canceled', 'rejected', 'denied'].includes(status)) {
       throw loginError('二维码已失效或登录已取消，请重新扫码');
     }
-    if (['2', 'scanned'].includes(status)) host.signInPrompt({ qr: qr.toString(), text: '已扫码，请在汽水音乐 App 中确认登录' });
-    if (['3', 'confirmed'].includes(status)) {
+    if (['2', 'scanned'].includes(status)) host.signInPrompt({ qr, text: '已扫码，请在汽水音乐 App 中确认登录' });
+    if (['3', 'confirmed', 'success'].includes(status)) {
+      const completion = state.redirect_url ?? state.redirectUrl;
+      if (!(cookies.sessionid || cookies.sessionid_ss) && completion) await completeConfirmedLogin(completion, cookies, epoch);
+      if (epoch !== loginEpoch) break;
       if (!cookies.sessionid && !cookies.sessionid_ss) throw loginError('扫码已确认，但汽水未返回可用会话，请重新登录');
       host.signInPrompt({ text: '扫码已确认，正在核验账号…' });
       const user = await profile(cookies);
       if (epoch !== loginEpoch) break;
+      sessionRevision++;
       host.storage.set('session', { cookies, profile: user });
       accountCheckedAt = Date.now();
       host.signInPrompt({ text: '登录成功' });
@@ -377,6 +483,7 @@ export async function signIn() {
 
 export function signOut() {
   loginEpoch++;
+  sessionRevision++;
   accountCheckedAt = 0;
   host.storage.remove('session');
 }
