@@ -452,8 +452,10 @@ export async function signIn() {
   const expiresAt = expiry > 1e12 ? expiry : expiry > 1e9 ? expiry * 1000 : Date.now() + (expiry || 180) * 1000;
   const deadline = Math.min(Date.now() + 180000, expiresAt);
   while (Date.now() < deadline && epoch === loginEpoch) {
-    await new Promise(resolve => setTimeout(resolve, 2000));
-    if (epoch !== loginEpoch) break;
+    const remaining = deadline - Date.now();
+    if (remaining <= 3500) break;
+    await new Promise(resolve => setTimeout(resolve, 3500));
+    if (epoch !== loginEpoch || Date.now() >= deadline) break;
     const state = await passport('/passport/web/check_qrconnect/?' + AUTH_QUERY, cookies, {
       need_logo: 'false', need_short_url: 'false', is_frontier: String(frontier), token: data.token, is_new_login: '1', next: PASSPORT,
     });

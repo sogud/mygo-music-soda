@@ -1,7 +1,7 @@
 {
   "id": "soda",
   "name": "Soda",
-  "version": "0.3.0-beta.1",
+  "version": "0.3.0-beta.2",
   "minAppVersion": "0.1.18",
   "main": "index.js",
   "playback": "stream",
